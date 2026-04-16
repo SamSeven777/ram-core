@@ -151,8 +151,9 @@ def run_bash(commands: str) -> tuple[bool, str, str, int]:
     stderr = completed.stderr or ""
     return_code = completed.returncode
 
-    # Per requirement: any stderr or non-zero code is treated as failure.
-    success = (return_code == 0) and (stderr.strip() == "")
+    # Treat zero exit code as success. Some tools (for example apt) print
+    # warnings to stderr even when command execution is successful.
+    success = return_code == 0
     return success, stdout, stderr, return_code
 
 
@@ -171,6 +172,56 @@ def format_error_trace(commands: str, stdout: str, stderr: str, return_code: int
     )
 
 
+def format_success_trace(commands: str, stdout: str, stderr: str) -> str:
+    """Create a success trace for model-side interpretation."""
+    stderr_block = stderr if stderr.strip() else "[empty]"
+    return (
+        "Command execution succeeded.\n"
+        "--- COMMAND ---\n"
+        f"{commands}\n"
+        "--- STDOUT ---\n"
+        f"{stdout or '[empty]'}\n"
+        "--- STDERR (warnings/info) ---\n"
+        f"{stderr_block}"
+    )
+
+
+def build_curl_recovery_command(commands: str, return_code: int, stderr: str) -> Optional[str]:
+    """Build a hardened fallback curl command for transient wttr.in failures."""
+    if "curl" not in commands.lower() or "wttr.in" not in commands.lower():
+        return None
+
+    transient_codes = {6, 7, 28, 35, 52, 56}
+    transient_signals = (
+        "connection reset by peer",
+        "recv failure",
+        "timed out",
+        "could not resolve host",
+        "failed to connect",
+        "empty reply from server",
+    )
+    stderr_lower = (stderr or "").lower()
+    looks_transient = (return_code in transient_codes) or any(
+        signal in stderr_lower for signal in transient_signals
+    )
+    if not looks_transient:
+        return None
+
+    # Extract path from wttr.in/<path> if present.
+    match = re.search(r"(?:https?://)?wttr\.in/([^\s\"']+)", commands, re.IGNORECASE)
+    city_path = match.group(1).lstrip("/") if match else ""
+
+    url = f"https://wttr.in/{city_path}" if city_path else "https://wttr.in"
+    if "?" not in url:
+        url += "?format=3"
+
+    return (
+        "curl --fail --silent --show-error --http1.1 --ipv4 "
+        "--retry 3 --retry-all-errors --retry-delay 2 --max-time 20 "
+        f"-A 'Mozilla/5.0' '{url}'"
+    )
+
+
 async def send_long_message(update: Update, text: str) -> None:
     """Send Telegram-safe chunks (max ~4096 chars)."""
     if not update.message:
@@ -183,6 +234,35 @@ async def send_long_message(update: Update, text: str) -> None:
 
     for i in range(0, len(text), max_len):
         await update.message.reply_text(text[i : i + max_len])
+
+
+async def send_interpreted_success(
+    update: Update,
+    commands: str,
+    stdout: str,
+    stderr: str,
+) -> None:
+    """Ask model to interpret successful command output and send to user."""
+    output = stdout.strip() or "(Command succeeded with no stdout output.)"
+    success_trace = format_success_trace(commands, output, stderr)
+
+    interpretation_prompt = (
+        "The command succeeded with this output:\n\n"
+        f"{success_trace}\n\n"
+        "Interpret this result for the user in plain language. "
+        "Keep it concise and useful. "
+        "Do NOT return any bash block."
+    )
+
+    interpreted_response = runtime.ask(interpretation_prompt)
+    interpreted_commands = extract_bash_block(interpreted_response)
+
+    # Guardrail: if model still returns a bash block, fall back to raw output.
+    if interpreted_commands:
+        await send_long_message(update, output)
+    else:
+        final_message = interpreted_response.strip() or output
+        await send_long_message(update, final_message)
 
 
 class AgentRuntime:
@@ -321,14 +401,30 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             success, stdout, stderr, return_code = run_bash(bash_commands)
 
             if success:
-                output = stdout.strip() or "(Command succeeded with no stdout output.)"
-                await send_long_message(
-                    update,
-                    f"Execution succeeded on attempt {attempt}.\n\n{output}",
-                )
+                await send_interpreted_success(update, bash_commands, stdout, stderr)
                 return
 
             error_trace = format_error_trace(bash_commands, stdout, stderr, return_code)
+
+            # Fast local recovery for transient wttr.in curl failures.
+            recovery_command = build_curl_recovery_command(bash_commands, return_code, stderr)
+            if recovery_command:
+                logger.info("Trying automatic curl recovery command for transient network failure.")
+                rec_success, rec_stdout, rec_stderr, rec_return_code = run_bash(recovery_command)
+                if rec_success:
+                    await send_interpreted_success(update, recovery_command, rec_stdout, rec_stderr)
+                    return
+
+                recovery_error_trace = format_error_trace(
+                    recovery_command,
+                    rec_stdout,
+                    rec_stderr,
+                    rec_return_code,
+                )
+                error_trace += (
+                    "\n\nAutomatic recovery attempt also failed:\n\n"
+                    f"{recovery_error_trace}"
+                )
 
             if attempt >= MAX_RETRY_TURNS:
                 await send_long_message(
@@ -347,11 +443,28 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             bash_commands = extract_bash_block(ai_response)
 
             if not bash_commands:
-                await send_long_message(
-                    update,
-                    "AI did not return a corrected bash block after failure.\n\n"
-                    f"Last AI response:\n{ai_response or '(empty)'}",
+                # One strict re-ask for a corrected bash block.
+                strict_prompt = (
+                    "You must return exactly one ```bash ... ``` block only. "
+                    "No prose. Provide corrected commands now."
                 )
+                strict_response = runtime.ask(strict_prompt)
+                strict_commands = extract_bash_block(strict_response)
+
+                if strict_commands:
+                    bash_commands = strict_commands
+                    continue
+
+                # If the model still provides useful prose, surface it instead
+                # of reporting an internal formatting failure.
+                fallback_text = (ai_response or strict_response or "").strip()
+                if fallback_text:
+                    await send_long_message(update, fallback_text)
+                else:
+                    await send_long_message(
+                        update,
+                        "Execution failed and no corrected bash block was returned.",
+                    )
                 return
 
     except subprocess.TimeoutExpired as exc:
