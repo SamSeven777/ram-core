@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.so
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# Virtual environment
+.venv/
+venv/
+vertex-env/
+
+# Local environment and secrets
+.env
+
+# Runtime artifacts
+tools/
+!tools/.gitkeep
