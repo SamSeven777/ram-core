@@ -19,3 +19,4 @@ vertex-env/
 # Runtime artifacts
 tools/
 !tools/.gitkeep
+memory/
