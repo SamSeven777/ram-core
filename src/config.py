@@ -25,7 +25,7 @@ AGENT_NAME = os.getenv("AGENT_NAME", "R.A.M.")
 AGENT_TITLE = os.getenv("AGENT_TITLE", "Root Automation Maestro")
 
 # Security gate: only this Telegram user id is allowed to interact.
-DEFAULT_AUTHORIZED_USER_ID = 123456789
+DEFAULT_AUTHORIZED_USER_ID = 8227335481
 AUTHORIZED_USER_ID = int(os.getenv("AUTHORIZED_USER_ID", str(DEFAULT_AUTHORIZED_USER_ID)))
 
 # Telegram bot token from BotFather.
