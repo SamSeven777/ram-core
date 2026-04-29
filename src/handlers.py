@@ -297,6 +297,7 @@ class BotHandlers:
 
     async def handle_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Show usage help to the authorized user via /start."""
+        logger.info(f"DEBUG: handle_start called from user_id={update.effective_user.id}")
         del context
 
         if not update.message or not update.effective_user:
@@ -318,6 +319,7 @@ class BotHandlers:
 
     async def handle_text(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Main bot loop: authorize user, ask model, execute, self-correct on errors."""
+        logger.info(f"DEBUG: handle_text called from user_id={update.effective_user.id}")
         del context
 
         if not update.message or not update.effective_user:
@@ -328,6 +330,7 @@ class BotHandlers:
             logger.warning("Ignored unauthorized user id=%s", update.effective_user.id)
             return
 
+        logger.info(f"DEBUG: Received message from user_id={update.effective_user.id}")
         user_text = (update.message.text or "").strip()
         if not user_text:
             return
